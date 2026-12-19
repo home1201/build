@@ -15,6 +15,10 @@ on:
         description: "목표 vermagic"
         required: true
         default: "6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k"
+      force_base:
+        description: "소스 버전 고정 실패 시 Makefile SUBLEVEL 강제"
+        type: boolean
+        default: true
       tier2:
         description: "tier2 옵션 추가 (MACVLAN / IP6_NF_NAT)"
         type: boolean
@@ -64,10 +68,9 @@ jobs:
           git config --global user.email "ci-builder@localhost"
           git config --global color.ui false
 
-      - name: Sync and pin version
+      - name: Sync
         env:
           BRANCH: ${{ inputs.branch }}
-          WANT_VERSION: ${{ inputs.want_version }}
         run: |
           set -euo pipefail
           export PATH="$HOME/bin:$PATH"
@@ -75,31 +78,69 @@ jobs:
           repo init -u https://android.googlesource.com/kernel/manifest \
                     -b "$BRANCH" --depth=1
           repo sync -c --no-tags -j4
+          echo "── HEAD"
+          git -C common rev-parse --short=12 HEAD
+          echo "── 리모트"
+          git -C common remote -v | head -4
+          echo "── KMI"
+          grep -E "KMI_GENERATION|BRANCH=" build/build.config.constants || true
+          echo "── stock.config"
+          test -f "$GITHUB_WORKSPACE/stock.config" && echo present || echo absent
+          df -h /
 
-          cd common
-          echo "── 브랜치 HEAD"
-          git rev-parse --short=12 HEAD
+      - name: Pin kernel base version
+        env:
+          WANT_VERSION: ${{ inputs.want_version }}
+          FORCE_BASE: ${{ inputs.force_base }}
+        run: |
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE/kernel/common"
 
-          echo "── 히스토리 확보"
-          git fetch --unshallow origin 2>/dev/null || git fetch --depth=4000 origin
+          REMOTE=$(git remote | head -1)
+          URL=$(git remote get-url "$REMOTE")
+          echo "REMOTE=$REMOTE"
+          echo "URL=$URL"
+
+          echo "── 현재 버전"
+          grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
+
+          echo "── 히스토리 확장"
+          git fetch --deepen=5000 "$REMOTE" 2>/dev/null \
+            || git fetch --depth=5000 "$URL" 2>/dev/null \
+            || echo "::warning::히스토리 확장 실패"
 
           echo "── ${WANT_VERSION} 커밋 탐색"
-          C=$(git log --all --format=%H --grep="${WANT_VERSION}" -1 || true)
-          if [ -n "$C" ]; then
-            git checkout -q "$C"
-            echo "checkout $C"
-          else
-            echo "::warning::${WANT_VERSION} 커밋을 찾지 못함 — HEAD 사용"
+          C=$(git log --all --format=%H --grep="${WANT_VERSION}" -1 2>/dev/null || true)
+          if [ -z "$C" ]; then
+            echo "::warning::로그에서 못 찾음 — 태그 시도"
+            T="v${WANT_VERSION}"
+            git fetch --depth=1 "$URL" "refs/tags/${T}:refs/tags/${T}" 2>/dev/null \
+              && C=$(git rev-parse "refs/tags/${T}") || true
           fi
 
-          echo "── 확인"
-          grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
-          git rev-parse --short=12 HEAD
+          if [ -n "$C" ]; then
+            git checkout -q "$C" && echo "checkout $C"
+            grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
+            SUB=$(awk '/^SUBLEVEL =/{print $3}' Makefile)
+            if [ "$SUB" != "${WANT_VERSION##*.}" ]; then
+              echo "::warning::체크아웃했지만 SUBLEVEL=$SUB — 다음 단계에서 보정"
+            else
+              echo "BASE VERSION OK ($WANT_VERSION)"
+              exit 0
+            fi
+          else
+            echo "::warning::${WANT_VERSION} 소스를 특정하지 못함"
+          fi
 
-          cd ..
-          grep -E "KMI_GENERATION|BRANCH=" build/build.config.constants || true
-          test -f "$GITHUB_WORKSPACE/stock.config" && echo "stock.config present" || echo "stock.config absent"
-          df -h /
+          if [ "${FORCE_BASE}" = "true" ]; then
+            echo "── Makefile SUBLEVEL/${WANT_VERSION##*.} 로 보정"
+            sed -i -E "s/^VERSION = .*/VERSION = 6/;s/^PATCHLEVEL = .*/PATCHLEVEL = 6/;s/^SUBLEVEL = .*/SUBLEVEL = ${WANT_VERSION##*.}/" Makefile
+            git -c user.name=ci -c user.email=ci@localhost commit -am "build: pin base version" -q || true
+            grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
+            echo "BASE VERSION FORCED"
+          else
+            echo "::warning::force_base=false — 현재 버전 그대로 진행"
+          fi
 
       - name: Apply fragment
         env:
@@ -177,6 +218,7 @@ jobs:
           echo "════ 1. vermagic"
           V=$(strings "$IMG" | grep -m1 -E "^6\.6\.[0-9]+")
           echo "$V"
+
           echo "════ 2. 목표 일치 판정"
           if printf '%s' "$V" | grep -q "^${EXPECTED} SMP"; then
             echo "VERMAGIC OK"
@@ -184,12 +226,12 @@ jobs:
             echo "VERMAGIC MISMATCH — 기대: ${EXPECTED} SMP ..."
           fi
 
-          echo "════ 3. 옵션 (config 발견 시)"
+          echo "════ 3. 옵션"
           if [ -n "$CFG" ]; then
             cp -f "$CFG" "$GITHUB_WORKSPACE/out_config" || true
             grep -E "CONFIG_(LOCALVERSION=|SYSVIPC=|POSIX_MQUEUE=|IPC_NS=|PID_NS=|UTS_NS=|USER_NS=|DEVTMPFS=)" "$CFG" || true
           else
-            echo "config 미발견 — 기기에서 /proc/config.gz 로 확인"
+            echo "config 미발견"
           fi
 
           echo "════ 4. stock.config 대비 차이"
