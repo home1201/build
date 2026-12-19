@@ -26,7 +26,6 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      # ─────────────────────────────────────────────
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -37,7 +36,6 @@ jobs:
           test -f droidspaces.fragment && echo "FRAGMENT OK"
           ls -l droidspaces.fragment
 
-      # ─────────────────────────────────────────────
       - name: Free disk
         run: |
           set -euo pipefail
@@ -62,7 +60,6 @@ jobs:
           git config --global user.email "ci-builder@localhost"
           git config --global color.ui false
 
-      # ─────────────────────────────────────────────
       - name: Sync
         env:
           BRANCH: ${{ inputs.branch }}
@@ -81,7 +78,6 @@ jobs:
           test -f "$GITHUB_WORKSPACE/stock.config" && echo present || echo absent
           df -h /
 
-      # ─────────────────────────────────────────────
       - name: Apply fragment
         env:
           TIER2: ${{ inputs.tier2 }}
@@ -99,7 +95,6 @@ jobs:
           echo "── 최종 fragment"
           cat "$CFG/droidspaces.fragment"
 
-      # ─────────────────────────────────────────────
       - name: Apply SYSVIPC KABI patch
         working-directory: kernel/common
         run: |
@@ -118,7 +113,6 @@ jobs:
           fi
           git status --short
 
-      # ─────────────────────────────────────────────
       - name: Build
         working-directory: kernel
         env:
@@ -126,42 +120,39 @@ jobs:
         run: |
           set -euo pipefail
           export BUILD_NUMBER="$BID"
-          rm -rf dist
           tools/bazel build \
             --config=fast \
             --config=stamp \
-            --dist_dir="$PWD/dist" \
             --defconfig_fragment=//common:arch/arm64/configs/droidspaces.fragment \
             --local_ram_resources=12288 \
             //common:kernel_aarch64_dist
-          echo "── dist 내용"
-          ls -lh dist
 
-      # ─────────────────────────────────────────────
+          echo "── 산출물 탐색"
+          find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name Image 2>/dev/null | head -5
+          find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name config 2>/dev/null | head -5
+          ls -la "$PWD/bazel-bin/common" 2>/dev/null | head -30 || true
+
       - name: Gate
         working-directory: kernel
         run: |
           set -uo pipefail
 
-          IMG=""; CFG=""
-          for d in "$PWD/dist" \
-                   "$PWD/bazel-bin/common/kernel_aarch64_dist" \
-                   "$PWD/bazel-bin/common/kernel_aarch64"; do
-            [ -d "$d" ] || continue
-            if [ -z "$IMG" ] && [ -f "$d/Image" ];   then IMG="$d/Image"; fi
-            if [ -z "$CFG" ] && [ -f "$d/.config" ]; then CFG="$d/.config"; fi
-            if [ -z "$CFG" ] && [ -f "$d/config" ];  then CFG="$d/config";  fi
-          done
-
+          IMG=$(find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name Image 2>/dev/null \
+                | grep -v '/boot/' | head -1)
           if [ -z "$IMG" ]; then
             echo "::error::Image를 찾지 못함"
-            ls -la "$PWD" | head -20
-            ls -la "$PWD/bazel-bin/common" 2>/dev/null | head -20
-            find "$PWD" -maxdepth 6 -name Image -type f 2>/dev/null | head -10
+            ls -la "$PWD/bazel-bin/common" 2>/dev/null | head -30
             exit 1
           fi
-          echo "IMAGE=$IMG"
-          echo "CONFIG=$CFG"
+          DIST=$(dirname "$IMG")
+
+          CFG=""
+          for c in "$DIST/.config" "$DIST/config"; do
+            [ -f "$c" ] && CFG="$c" && break
+          done
+          echo "IMG=$IMG"
+          echo "DIST=$DIST"
+          echo "CFG=$CFG"
 
           echo "════ 1. 요청한 옵션"
           if [ -n "$CFG" ]; then
@@ -169,7 +160,7 @@ jobs:
             echo "════ 2. LOCALVERSION 계열"
             grep -E "CONFIG_LOCALVERSION" "$CFG" || true
           else
-            echo "config 파일 없음"
+            echo "config 없음"
           fi
 
           echo "════ 3. vermagic"
@@ -184,14 +175,30 @@ jobs:
             head -60 "$GITHUB_WORKSPACE/diffconfig.txt"
             echo "(차이 $(grep -cE '^[+-](CONFIG_|# CONFIG_)' "$GITHUB_WORKSPACE/diffconfig.txt" || echo 0) 줄)"
           else
-            echo "stock.config 또는 config 없음 — 생략"
+            echo "생략"
           fi
 
           echo "════ 5. 산출물"
           ls -lh "$IMG"
-          cp -f "$IMG" "$GITHUB_WORKSPACE/Image"
+          { echo "IMAGE=$IMG"; echo "DIST=$DIST"; echo "CFG=$CFG"; } > "$GITHUB_WORKSPACE/paths.txt"
 
-      # ─────────────────────────────────────────────
+      - name: Collect artifacts
+        if: always()
+        working-directory: kernel
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          IMG=$(find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name Image 2>/dev/null \
+                | grep -v '/boot/' | head -1)
+          if [ -n "$IMG" ]; then
+            cp -f "$IMG" "$GITHUB_WORKSPACE/out/Image"
+            D=$(dirname "$IMG")
+            for c in "$D/.config" "$D/config"; do
+              [ -f "$c" ] && cp -f "$c" "$GITHUB_WORKSPACE/out/config" && break
+            done
+          fi
+          ls -lh "$GITHUB_WORKSPACE/out" || true
+
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -200,8 +207,8 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
           path: |
-            Image
-            kernel/dist/config
-            kernel/dist/.config
+            out/Image
+            out/config
             diffconfig.txt
+            paths.txt
             droidspaces.fragment
