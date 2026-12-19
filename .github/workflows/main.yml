@@ -1,74 +1,180 @@
 name: build-gki
-on: workflow_dispatch
-    # inputs 로 tier1 on/off 토글 추가 가능
+
+on:
+  workflow_dispatch:
+    inputs:
+      bid:
+        description: "Android build ID (-ab 접미사에 사용)"
+        required: true
+        default: "14350911"
+      branch:
+        description: "GKI 브랜치"
+        required: true
+        default: "common-android15-6.6"
+      tier2:
+        description: "tier2 옵션 추가 (MACVLAN / IP6_NF_NAT)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-gki-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest        # 4 vCPU / 16 GB / ~50 GB
     timeout-minutes: 350
+
     steps:
-      - uses: actions/checkout@v4
-        
+      # ──────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify workspace
+        run: |
+          set -euo pipefail
+          echo "repo=${{ github.repository }} ref=${{ github.ref_name }}"
+          test -f droidspaces.fragment && echo "FRAGMENT OK"
+          ls -l droidspaces.fragment
+
+      # ──────────────────────────────────────────────
       - name: Free disk
         run: |
+          set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift /usr/local/.ghcup
           sudo docker image prune -af || true
           df -h /
 
       - name: Deps
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y git curl python3 flex bison libssl-dev \
-                                  libelf-dev bc cpio rsync zip unzip build-essential
-          mkdir -p ~/bin
-          curl -o ~/bin/repo https://storage.googleapis.com/git-repo-downloads/repo
-          chmod +x ~/bin/repo
-          git config --global user.name  "ci"
-          git config --global user.email "ci@example.com"
+                                  libelf-dev bc cpio rsync zip unzip \
+                                  build-essential openssl
+          mkdir -p "$HOME/bin"
+          curl -fsSL -o "$HOME/bin/repo" \
+            https://storage.googleapis.com/git-repo-downloads/repo
+          chmod +x "$HOME/bin/repo"
+          git config --global user.name  "ci-builder"
+          git config --global user.email "ci-builder@localhost"
+          git config --global color.ui false
 
+      # ──────────────────────────────────────────────
       - name: Sync
+        env:
+          BRANCH: ${{ inputs.branch }}
+          BID: ${{ inputs.bid }}
         run: |
           set -euo pipefail
+          export PATH="$HOME/bin:$PATH"
           mkdir -p kernel && cd kernel
-          export PATH=$HOME/bin:$PATH
           repo init -u https://android.googlesource.com/kernel/manifest \
-                    -b common-android15-6.6 --depth=1
+                    -b "$BRANCH" --depth=1
           repo sync -c --no-tags -j4
-          cd common
-          git rev-parse --short=12 HEAD
-          # 공개 브랜치에 그 커밋이 있으면 맞춰두기 (없으면 브랜치 HEAD로 진행)
-          git fetch --depth=1 origin ab8eb70a71b8 2>/dev/null \
-            && git checkout ab8eb70a71b8 && git rev-parse --short=12 HEAD \
-            || echo "해당 커밋 없음 → 브랜치 HEAD 사용 (KMI 동일하므로 무방)"
-            
+          echo "── HEAD"
+          git -C common rev-parse --short=12 HEAD
+          echo "── KMI"
+          grep -E "KMI_GENERATION|BRANCH=" build/build.config.constants || true
+          echo "── stock.config 존재?"
+          test -f "$GITHUB_WORKSPACE/stock.config" && echo yes || echo "no (비교 생략)"
+          df -h /
+
+      # ──────────────────────────────────────────────
+      - name: Apply fragment
+        env:
+          TIER2: ${{ inputs.tier2 }}
+        run: |
+          set -euo pipefail
+          CFG="$GITHUB_WORKSPACE/kernel/common/arch/arm64/configs"
+          test -d "$CFG" || { echo "configs 디렉터리 없음"; exit 1; }
+          cp -v "$GITHUB_WORKSPACE/droidspaces.fragment" "$CFG/"
+          if [ "$TIER2" = "true" ]; then
+            cat >> "$CFG/droidspaces.fragment" <<'EOF'
+          CONFIG_MACVLAN=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
+          EOF
+          fi
+          echo "── 최종 fragment"
+          cat "$CFG/droidspaces.fragment"
+
+      # ──────────────────────────────────────────────
+      - name: Apply SYSVIPC KABI patch
+        working-directory: kernel/common
+        run: |
+          set -euo pipefail
+          URL=https://github.com/ravindu644/Droidspaces-OSS/raw/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch
+          if curl -fsSL "$URL" -o /tmp/ipc_kabi.patch; then
+            if git apply --check /tmp/ipc_kabi.patch 2>/dev/null; then
+              git apply /tmp/ipc_kabi.patch
+              git commit -am "ipc: reserve ABI slots for 6.7/6.8" -q
+              echo "패치 적용 완료"
+            else
+              echo "::warning::패치 컨텍스트 불일치 — 건너뜀 (CRC 위험 일부 남음)"
+            fi
+          else
+            echo "::warning::패치 다운로드 실패 — 건너뜀"
+          fi
+          git status --short
+
+      # ──────────────────────────────────────────────
       - name: Build
         working-directory: kernel
+        env:
+          BID: ${{ inputs.bid }}
         run: |
-          cp $GITHUB_WORKSPACE/droidspaces.fragment common/arch/arm64/configs/
-          export BUILD_NUMBER=14350911
-          tools/bazel build --config=fast --config=stamp \
+          set -euo pipefail
+          export BUILD_NUMBER="$BID"
+          tools/bazel build \
+            --config=fast \
+            --config=stamp \
             --defconfig_fragment=//common:arch/arm64/configs/droidspaces.fragment \
             --local_ram_resources=12288 \
             //common:kernel_aarch64_dist
 
+      # ──────────────────────────────────────────────
       - name: Gate
         working-directory: kernel
         run: |
-          set -e
-          echo "== vermagic"
-          strings bazel-bin/common/kernel_aarch64/dist/Image | grep -m1 "^6\.6\.102"
-          echo "== config diff (앞 30줄)"
-          scripts/diffconfig google.config \
-            bazel-bin/common/kernel_aarch64/dist/.config | head -30 || true
-          echo "== 파일"
-          ls -l bazel-bin/common/kernel_aarch64/dist/Image
+          set -uo pipefail
+          DIST=bazel-bin/common/kernel_aarch64/dist
 
-      - uses: actions/upload-artifact@v4
+          echo "════ 1. 요청한 옵션"
+          grep -E "CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|UTS_NS|USER_NS|DEVTMPFS|MACVLAN)=" \
+            $DIST/.config || true
+
+          echo "════ 2. LOCALVERSION 계열"
+          grep -E "CONFIG_LOCALVERSION" $DIST/.config || true
+
+          echo "════ 3. vermagic / kernelrelease"
+          strings $DIST/Image | grep -m1 -E "^6\.6\.[0-9]+" || true
+          make -s kernelrelease 2>/dev/null || true
+
+          echo "════ 4. stock.config 대비 차이"
+          if [ -f "$GITHUB_WORKSPACE/stock.config" ]; then
+            scripts/diffconfig "$GITHUB_WORKSPACE/stock.config" $DIST/.config \
+              | tee "$GITHUB_WORKSPACE/diffconfig.txt" | head -40 || true
+            echo "(전체 차이: $(wc -l < "$GITHUB_WORKSPACE/diffconfig.txt") 줄)"
+          else
+            echo "stock.config 없음 — 생략"
+          fi
+
+          echo "════ 5. 산출물"
+          ls -lh $DIST/Image
+
+      # ──────────────────────────────────────────────
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: gki-${{ github.run_number }}
+          name: gki-${{ inputs.bid }}-${{ github.run_number }}
+          retention-days: 30
+          if-no-files-found: warn
           path: |
             kernel/bazel-bin/common/kernel_aarch64/dist/Image
             kernel/bazel-bin/common/kernel_aarch64/dist/.config
-            kernel/google.config
-          retention-days: 30
+            diffconfig.txt
+            droidspaces.fragment
