@@ -30,21 +30,23 @@ jobs:
           set -euo pipefail
           mkdir -p kernel && cd kernel
           export PATH=$HOME/bin:$PATH
-          BID=14350911
-          BASE=https://ci.android.com/builds/submitted/$BID/kernel_aarch64/latest/raw
-          curl -fLO $BASE/manifest_$BID.xml
-          curl -fLo google.config $BASE/config
           repo init -u https://android.googlesource.com/kernel/manifest \
                     -b common-android15-6.6 --depth=1
-          cp manifest_$BID.xml .repo/manifests/default.xml
           repo sync -c --no-tags -j4
-          cd common && git rev-parse --short=12 HEAD
-
+          cd common
+          git rev-parse --short=12 HEAD
+          # 공개 브랜치에 그 커밋이 있으면 맞춰두기 (없으면 브랜치 HEAD로 진행)
+          git fetch --depth=1 origin ab8eb70a71b8 2>/dev/null \
+            && git checkout ab8eb70a71b8 && git rev-parse --short=12 HEAD \
+            || echo "해당 커밋 없음 → 브랜치 HEAD 사용 (KMI 동일하므로 무방)"
+            
       - name: Build
         working-directory: kernel
         run: |
+          cp $GITHUB_WORKSPACE/droidspaces.fragment common/arch/arm64/configs/
           export BUILD_NUMBER=14350911
           tools/bazel build --config=fast --config=stamp \
+            --defconfig_fragment=//common:arch/arm64/configs/droidspaces.fragment \
             --local_ram_resources=12288 \
             //common:kernel_aarch64_dist
 
