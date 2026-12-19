@@ -1,7 +1,6 @@
 # droidspaces.fragment (최종 병합값이 이겨야 함)
 CONFIG_LOCALVERSION="-android15-8-gab8eb70a71b8-ab14350911-4k"
 CONFIG_LOCALVERSION_AUTO=n
-
 CONFIG_PID_NS=y
 CONFIG_UTS_NS=y
 CONFIG_IPC_NS=y
