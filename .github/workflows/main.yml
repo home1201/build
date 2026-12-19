@@ -1,0 +1,70 @@
+name: build-gki
+on: workflow_dispatch
+    # inputs 로 tier1 on/off 토글 추가 가능
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 flex bison libssl-dev \
+                                  libelf-dev bc cpio rsync zip unzip build-essential
+          mkdir -p ~/bin
+          curl -o ~/bin/repo https://storage.googleapis.com/git-repo-downloads/repo
+          chmod +x ~/bin/repo
+          git config --global user.name  "ci"
+          git config --global user.email "ci@example.com"
+
+      - name: Sync
+        run: |
+          set -euo pipefail
+          mkdir -p kernel && cd kernel
+          export PATH=$HOME/bin:$PATH
+          BID=14350911
+          BASE=https://ci.android.com/builds/submitted/$BID/kernel_aarch64/latest/raw
+          curl -fLO $BASE/manifest_$BID.xml
+          curl -fLo google.config $BASE/config
+          repo init -u https://android.googlesource.com/kernel/manifest \
+                    -b common-android15-6.6 --depth=1
+          cp manifest_$BID.xml .repo/manifests/default.xml
+          repo sync -c --no-tags -j4
+          cd common && git rev-parse --short=12 HEAD
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          export BUILD_NUMBER=14350911
+          tools/bazel build --config=fast --config=stamp \
+            --local_ram_resources=12288 \
+            //common:kernel_aarch64_dist
+
+      - name: Gate
+        working-directory: kernel
+        run: |
+          set -e
+          echo "== vermagic"
+          strings bazel-bin/common/kernel_aarch64/dist/Image | grep -m1 "^6\.6\.102"
+          echo "== config diff (앞 30줄)"
+          scripts/diffconfig google.config \
+            bazel-bin/common/kernel_aarch64/dist/.config | head -30 || true
+          echo "== 파일"
+          ls -l bazel-bin/common/kernel_aarch64/dist/Image
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gki-${{ github.run_number }}
+          path: |
+            kernel/bazel-bin/common/kernel_aarch64/dist/Image
+            kernel/bazel-bin/common/kernel_aarch64/dist/.config
+            kernel/google.config
+          retention-days: 30
