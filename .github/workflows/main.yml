@@ -7,14 +7,6 @@ on:
         description: "GKI 브랜치"
         required: true
         default: "common-android15-6.6"
-      bid:
-        description: "Android build ID (-ab 접미사)"
-        required: true
-        default: "14350911"
-      scmversion:
-        description: "고정할 SCM 버전 (stock sha)"
-        required: true
-        default: "gab8eb70a71b8"
       want_version:
         description: "고정할 커널 베이스 버전"
         required: true
@@ -88,8 +80,6 @@ jobs:
           repo sync -c --no-tags -j4
           echo "── HEAD"
           git -C common rev-parse --short=12 HEAD
-          echo "── 리모트"
-          git -C common remote -v | head -4
           echo "── KMI"
           grep -E "KMI_GENERATION|BRANCH=" build/build.config.constants || true
           df -h /
@@ -105,7 +95,6 @@ jobs:
           REMOTE=$(git remote | head -1)
           URL=$(git remote get-url "$REMOTE")
           echo "REMOTE=$REMOTE"
-          echo "URL=$URL"
 
           echo "── 현재 버전"
           grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
@@ -118,7 +107,6 @@ jobs:
           echo "── ${WANT_VERSION} 커밋 탐색"
           C=$(git log --all --format=%H --grep="${WANT_VERSION}" -1 2>/dev/null || true)
           if [ -z "$C" ]; then
-            echo "::warning::로그에서 못 찾음 — 태그 시도"
             T="v${WANT_VERSION}"
             git fetch --depth=1 "$URL" "refs/tags/${T}:refs/tags/${T}" 2>/dev/null \
               && C=$(git rev-parse "refs/tags/${T}") || true
@@ -126,8 +114,8 @@ jobs:
 
           if [ -n "$C" ]; then
             git checkout -q "$C" && echo "checkout $C"
-            grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
             SUB=$(awk '/^SUBLEVEL =/{print $3}' Makefile)
+            grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
             if [ "$SUB" = "${WANT_VERSION##*.}" ]; then
               echo "BASE VERSION OK ($WANT_VERSION)"
               exit 0
@@ -138,7 +126,6 @@ jobs:
           fi
 
           if [ "${FORCE_BASE}" = "true" ]; then
-            echo "── Makefile SUBLEVEL 보정"
             sed -i -E "s/^VERSION = .*/VERSION = 6/;s/^PATCHLEVEL = .*/PATCHLEVEL = 6/;s/^SUBLEVEL = .*/SUBLEVEL = ${WANT_VERSION##*.}/" Makefile
             git -c user.name=ci -c user.email=ci@localhost commit -am "build: pin base version" -q || true
             grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
@@ -190,27 +177,18 @@ jobs:
         working-directory: kernel/common
         run: |
           set -uo pipefail
-          echo "── 수정/미추적"
-          git status --short | head -30
           git clean -xdfq
-          echo "── 정리 후"
+          echo "── 상태"
           git status --short | head -10
           git rev-parse --short=12 HEAD
 
       - name: Build
         working-directory: kernel
-        env:
-          BID: ${{ inputs.bid }}
-          SCMVER: ${{ inputs.scmversion }}
         run: |
           set -euo pipefail
-          export BUILD_NUMBER="$BID"
-          export STABLE_SCMVERSION="$SCMVER"
-          echo "BUILD_NUMBER=$BUILD_NUMBER"
-          echo "STABLE_SCMVERSION=$STABLE_SCMVERSION"
+          unset BUILD_NUMBER STABLE_SCMVERSION || true
           tools/bazel build \
             --config=fast \
-            --config=stamp \
             --defconfig_fragment=//common:arch/arm64/configs/droidspaces.fragment \
             --local_ram_resources=12288 \
             //common:kernel_aarch64_dist
