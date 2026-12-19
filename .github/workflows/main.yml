@@ -3,14 +3,18 @@ name: build-gki
 on:
   workflow_dispatch:
     inputs:
-      bid:
-        description: "Android build ID (-ab 접미사)"
-        required: true
-        default: "14350911"
       branch:
         description: "GKI 브랜치"
         required: true
         default: "common-android15-6.6"
+      want_version:
+        description: "고정할 커널 베이스 버전"
+        required: true
+        default: "6.6.102"
+      expected:
+        description: "목표 vermagic"
+        required: true
+        default: "6.6.102-android15-8-gab8eb70a71b8-ab14350911-4k"
       tier2:
         description: "tier2 옵션 추가 (MACVLAN / IP6_NF_NAT)"
         type: boolean
@@ -60,9 +64,10 @@ jobs:
           git config --global user.email "ci-builder@localhost"
           git config --global color.ui false
 
-      - name: Sync
+      - name: Sync and pin version
         env:
           BRANCH: ${{ inputs.branch }}
+          WANT_VERSION: ${{ inputs.want_version }}
         run: |
           set -euo pipefail
           export PATH="$HOME/bin:$PATH"
@@ -70,12 +75,30 @@ jobs:
           repo init -u https://android.googlesource.com/kernel/manifest \
                     -b "$BRANCH" --depth=1
           repo sync -c --no-tags -j4
-          echo "── HEAD"
-          git -C common rev-parse --short=12 HEAD
-          echo "── KMI"
+
+          cd common
+          echo "── 브랜치 HEAD"
+          git rev-parse --short=12 HEAD
+
+          echo "── 히스토리 확보"
+          git fetch --unshallow origin 2>/dev/null || git fetch --depth=4000 origin
+
+          echo "── ${WANT_VERSION} 커밋 탐색"
+          C=$(git log --all --format=%H --grep="${WANT_VERSION}" -1 || true)
+          if [ -n "$C" ]; then
+            git checkout -q "$C"
+            echo "checkout $C"
+          else
+            echo "::warning::${WANT_VERSION} 커밋을 찾지 못함 — HEAD 사용"
+          fi
+
+          echo "── 확인"
+          grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
+          git rev-parse --short=12 HEAD
+
+          cd ..
           grep -E "KMI_GENERATION|BRANCH=" build/build.config.constants || true
-          echo "── stock.config"
-          test -f "$GITHUB_WORKSPACE/stock.config" && echo present || echo absent
+          test -f "$GITHUB_WORKSPACE/stock.config" && echo "stock.config present" || echo "stock.config absent"
           df -h /
 
       - name: Apply fragment
@@ -115,56 +138,59 @@ jobs:
 
       - name: Build
         working-directory: kernel
-        env:
-          BID: ${{ inputs.bid }}
         run: |
           set -euo pipefail
-          export BUILD_NUMBER="$BID"
           tools/bazel build \
             --config=fast \
-            --config=stamp \
             --defconfig_fragment=//common:arch/arm64/configs/droidspaces.fragment \
             --local_ram_resources=12288 \
             //common:kernel_aarch64_dist
 
-          echo "── 산출물 탐색"
-          find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name Image 2>/dev/null | head -5
-          find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name config 2>/dev/null | head -5
-          ls -la "$PWD/bazel-bin/common" 2>/dev/null | head -30 || true
+          echo "── Image 후보"
+          find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name Image 2>/dev/null \
+            | grep -v '/.runfiles/' | head -5
+          echo "── config 후보"
+          find -L "$PWD/bazel-bin" -maxdepth 8 -type f -name '.config' 2>/dev/null \
+            | grep -v '/.runfiles/' | head -5
 
       - name: Gate
         working-directory: kernel
+        env:
+          EXPECTED: ${{ inputs.expected }}
         run: |
           set -uo pipefail
 
           IMG=$(find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name Image 2>/dev/null \
-                | grep -v '/boot/' | head -1)
+                | grep -v '/.runfiles/' | head -1)
           if [ -z "$IMG" ]; then
             echo "::error::Image를 찾지 못함"
             ls -la "$PWD/bazel-bin/common" 2>/dev/null | head -30
             exit 1
           fi
-          DIST=$(dirname "$IMG")
 
-          CFG=""
-          for c in "$DIST/.config" "$DIST/config"; do
-            [ -f "$c" ] && CFG="$c" && break
-          done
+          CFG=$(find -L "$PWD/bazel-bin" -maxdepth 8 -type f -name '.config' 2>/dev/null \
+                | grep -v '/.runfiles/' | head -1)
+
           echo "IMG=$IMG"
-          echo "DIST=$DIST"
           echo "CFG=$CFG"
 
-          echo "════ 1. 요청한 옵션"
-          if [ -n "$CFG" ]; then
-            grep -E "CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|UTS_NS|USER_NS|DEVTMPFS|MACVLAN)" "$CFG" || true
-            echo "════ 2. LOCALVERSION 계열"
-            grep -E "CONFIG_LOCALVERSION" "$CFG" || true
+          echo "════ 1. vermagic"
+          V=$(strings "$IMG" | grep -m1 -E "^6\.6\.[0-9]+")
+          echo "$V"
+          echo "════ 2. 목표 일치 판정"
+          if printf '%s' "$V" | grep -q "^${EXPECTED} SMP"; then
+            echo "VERMAGIC OK"
           else
-            echo "config 없음"
+            echo "VERMAGIC MISMATCH — 기대: ${EXPECTED} SMP ..."
           fi
 
-          echo "════ 3. vermagic"
-          strings "$IMG" | grep -m1 -E "^6\.6\.[0-9]+" || true
+          echo "════ 3. 옵션 (config 발견 시)"
+          if [ -n "$CFG" ]; then
+            cp -f "$CFG" "$GITHUB_WORKSPACE/out_config" || true
+            grep -E "CONFIG_(LOCALVERSION=|SYSVIPC=|POSIX_MQUEUE=|IPC_NS=|PID_NS=|UTS_NS=|USER_NS=|DEVTMPFS=)" "$CFG" || true
+          else
+            echo "config 미발견 — 기기에서 /proc/config.gz 로 확인"
+          fi
 
           echo "════ 4. stock.config 대비 차이"
           STOCK="$GITHUB_WORKSPACE/stock.config"
@@ -178,37 +204,20 @@ jobs:
             echo "생략"
           fi
 
-          echo "════ 5. 산출물"
           ls -lh "$IMG"
-          { echo "IMAGE=$IMG"; echo "DIST=$DIST"; echo "CFG=$CFG"; } > "$GITHUB_WORKSPACE/paths.txt"
-
-      - name: Collect artifacts
-        if: always()
-        working-directory: kernel
-        run: |
-          set -uo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          IMG=$(find -L "$PWD/bazel-bin" -maxdepth 7 -type f -name Image 2>/dev/null \
-                | grep -v '/boot/' | head -1)
-          if [ -n "$IMG" ]; then
-            cp -f "$IMG" "$GITHUB_WORKSPACE/out/Image"
-            D=$(dirname "$IMG")
-            for c in "$D/.config" "$D/config"; do
-              [ -f "$c" ] && cp -f "$c" "$GITHUB_WORKSPACE/out/config" && break
-            done
-          fi
-          ls -lh "$GITHUB_WORKSPACE/out" || true
+          cp -f "$IMG" "$GITHUB_WORKSPACE/out_Image"
+          { echo "IMG=$IMG"; echo "CFG=$CFG"; echo "VERMAGIC=$V"; } > "$GITHUB_WORKSPACE/paths.txt"
 
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gki-${{ inputs.bid }}-${{ github.run_number }}
+          name: gki-${{ github.run_number }}
           retention-days: 30
           if-no-files-found: warn
           path: |
-            out/Image
-            out/config
+            out_Image
+            out_config
             diffconfig.txt
             paths.txt
             droidspaces.fragment
