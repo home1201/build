@@ -140,7 +140,7 @@ jobs:
         working-directory: kernel
         run: |
           set -uo pipefail
-          DIST=bazel-bin/common/kernel_aarch64/dist
+          DIST=bazel-bin/common/kernel_aarch64_dist
 
           echo "════ 1. 요청한 옵션"
           grep -E "CONFIG_(SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|UTS_NS|USER_NS|DEVTMPFS|MACVLAN)=" \
