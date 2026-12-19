@@ -7,6 +7,14 @@ on:
         description: "GKI 브랜치"
         required: true
         default: "common-android15-6.6"
+      bid:
+        description: "Android build ID (-ab 접미사)"
+        required: true
+        default: "14350911"
+      scmversion:
+        description: "고정할 SCM 버전 (stock sha)"
+        required: true
+        default: "gab8eb70a71b8"
       want_version:
         description: "고정할 커널 베이스 버전"
         required: true
@@ -84,8 +92,6 @@ jobs:
           git -C common remote -v | head -4
           echo "── KMI"
           grep -E "KMI_GENERATION|BRANCH=" build/build.config.constants || true
-          echo "── stock.config"
-          test -f "$GITHUB_WORKSPACE/stock.config" && echo present || echo absent
           df -h /
 
       - name: Pin kernel base version
@@ -122,18 +128,17 @@ jobs:
             git checkout -q "$C" && echo "checkout $C"
             grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
             SUB=$(awk '/^SUBLEVEL =/{print $3}' Makefile)
-            if [ "$SUB" != "${WANT_VERSION##*.}" ]; then
-              echo "::warning::체크아웃했지만 SUBLEVEL=$SUB — 다음 단계에서 보정"
-            else
+            if [ "$SUB" = "${WANT_VERSION##*.}" ]; then
               echo "BASE VERSION OK ($WANT_VERSION)"
               exit 0
             fi
+            echo "::warning::체크아웃했지만 SUBLEVEL=$SUB — 보정 단계로"
           else
             echo "::warning::${WANT_VERSION} 소스를 특정하지 못함"
           fi
 
           if [ "${FORCE_BASE}" = "true" ]; then
-            echo "── Makefile SUBLEVEL/${WANT_VERSION##*.} 로 보정"
+            echo "── Makefile SUBLEVEL 보정"
             sed -i -E "s/^VERSION = .*/VERSION = 6/;s/^PATCHLEVEL = .*/PATCHLEVEL = 6/;s/^SUBLEVEL = .*/SUBLEVEL = ${WANT_VERSION##*.}/" Makefile
             git -c user.name=ci -c user.email=ci@localhost commit -am "build: pin base version" -q || true
             grep -E "^VERSION =|^PATCHLEVEL =|^SUBLEVEL =" Makefile
@@ -158,6 +163,11 @@ jobs:
           fi
           echo "── 최종 fragment"
           cat "$CFG/droidspaces.fragment"
+          echo "── 커밋 (dirty 방지)"
+          git -C "$GITHUB_WORKSPACE/kernel/common" add arch/arm64/configs/droidspaces.fragment
+          git -C "$GITHUB_WORKSPACE/kernel/common" \
+            -c user.name=ci -c user.email=ci@localhost \
+            commit -m "ci: add droidspaces fragment" -q || true
 
       - name: Apply SYSVIPC KABI patch
         working-directory: kernel/common
@@ -175,14 +185,32 @@ jobs:
           else
             echo "::warning::패치 다운로드 실패 — 건너뜀"
           fi
-          git status --short
+
+      - name: Clean tree
+        working-directory: kernel/common
+        run: |
+          set -uo pipefail
+          echo "── 수정/미추적"
+          git status --short | head -30
+          git clean -xdfq
+          echo "── 정리 후"
+          git status --short | head -10
+          git rev-parse --short=12 HEAD
 
       - name: Build
         working-directory: kernel
+        env:
+          BID: ${{ inputs.bid }}
+          SCMVER: ${{ inputs.scmversion }}
         run: |
           set -euo pipefail
+          export BUILD_NUMBER="$BID"
+          export STABLE_SCMVERSION="$SCMVER"
+          echo "BUILD_NUMBER=$BUILD_NUMBER"
+          echo "STABLE_SCMVERSION=$STABLE_SCMVERSION"
           tools/bazel build \
             --config=fast \
+            --config=stamp \
             --defconfig_fragment=//common:arch/arm64/configs/droidspaces.fragment \
             --local_ram_resources=12288 \
             //common:kernel_aarch64_dist
